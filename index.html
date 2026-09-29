@@ -258,6 +258,7 @@
         <button data-days="7" onclick="setPeriod(7)">7 días</button>
         <button data-days="30" class="active" onclick="setPeriod(30)">30 días</button>
         <button data-days="90" onclick="setPeriod(90)">90 días</button>
+        <button onclick="setFullHistory()">Desde el inicio</button>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
         <input type="date" id="dateFrom" style="padding:8px 10px;">
@@ -304,8 +305,12 @@
       <div class="value" id="cardTicket">—</div>
     </div>
     <div class="card">
-      <div class="label">Comisiones ML</div>
+      <div class="label">Comisión ML</div>
       <div class="value" id="cardFees">—</div>
+    </div>
+    <div class="card">
+      <div class="label">Impuestos</div>
+      <div class="value" id="cardTax">—</div>
     </div>
     <div class="card accent">
       <div class="label">Ganancia neta</div>
@@ -362,6 +367,14 @@
       <span class="count" id="despachoCount"></span>
     </div>
     <div id="despachoTableWrap"><div class="empty">Sin datos aún</div></div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Ventas por provincia</h2>
+      <span class="count">unidades y compradores únicos del período elegido arriba</span>
+    </div>
+    <div id="provinceBreakdownWrap"><div class="empty">Sin datos aún</div></div>
   </section>
 
   <section>
@@ -596,6 +609,18 @@ async function applyCustomRange(){
   renderStockTable();
 }
 
+async function setFullHistory(){
+  document.querySelectorAll('#periodToggle button').forEach(b=> b.classList.remove('active'));
+  const LAUNCH_DATE = '2026-08-14';
+  PERIOD_FROM_KEY = LAUNCH_DATE;
+  PERIOD_TO_KEY = todayArgKey();
+  document.getElementById('dateFrom').value = PERIOD_FROM_KEY;
+  document.getElementById('dateTo').value = PERIOD_TO_KEY;
+  await loadSales();
+  renderForecast();
+  renderStockTable();
+}
+
 function setChartMetric(metric){
   CHART_METRIC = metric;
   document.querySelectorAll('#chartMetricToggle button').forEach(b=>{
@@ -615,6 +640,7 @@ async function loadAll(){
     renderForecast();
     renderRanking();
     renderStockTable();
+    renderProvinceBreakdown();
     setStatus('Actualizado ' + new Date().toLocaleTimeString('es-AR', {timeZone:'America/Argentina/Buenos_Aires'}));
   }catch(e){
     setStatus('Error al actualizar: ' + e.message, true);
@@ -811,23 +837,29 @@ async function loadSales(){
 
   const shipIds = [...new Set(raw.map(o => o.shipping && o.shipping.id).filter(Boolean))];
   const provinceCache = loadProvinceCache();
-  const missingIds = shipIds.filter(sid => !(sid in provinceCache));
+  const missingIds = shipIds.filter(sid => !(sid in provinceCache) || typeof provinceCache[sid] === 'string');
 
   if(missingIds.length > 0){
-    setStatus('Buscando provincia de '+missingIds.length+' orden(es) nueva(s) (de '+shipIds.length+' totales, el resto ya está en caché)...');
+    setStatus('Buscando provincia y envío de '+missingIds.length+' orden(es) nueva(s) (de '+shipIds.length+' totales, el resto ya está en caché)...');
   }
   for(const sid of missingIds){
     try{
       const ship = await mlFetch('/shipments/'+sid);
-      provinceCache[sid] = (ship.receiver_address && ship.receiver_address.state && ship.receiver_address.state.name) || 'Sin dato';
+      const province = (ship.receiver_address && ship.receiver_address.state && ship.receiver_address.state.name) || 'Sin dato';
+      const cost = (ship.shipping_option && typeof ship.shipping_option.cost === 'number') ? ship.shipping_option.cost
+                 : (typeof ship.cost === 'number' ? ship.cost : 0);
+      provinceCache[sid] = { province, cost };
     }catch(e){
-      provinceCache[sid] = 'Sin dato';
+      provinceCache[sid] = { province: 'Sin dato', cost: 0 };
     }
   }
   if(missingIds.length > 0) saveProvinceCache(provinceCache);
 
   raw.forEach(o=>{
-    o.province = (o.shipping && o.shipping.id) ? (provinceCache[o.shipping.id] || 'Sin dato') : 'Sin dato';
+    const sid = o.shipping && o.shipping.id;
+    const entry = sid ? provinceCache[sid] : null;
+    o.province = (entry && entry.province) || 'Sin dato';
+    o.shippingCost = (entry && typeof entry.cost === 'number') ? entry.cost : 0;
   });
 
   RAW_ORDERS = raw;
@@ -867,12 +899,26 @@ function setProvinceFilter(){
   runSalesAggregation();
 }
 
+function costoFijoMLPorTitulo(title){
+  const t = (title||'').toLowerCase();
+  if(t.includes('antisarro')) return 990;
+  if(t.includes('crema')) return 980;
+  if(t.includes('espuma') && t.includes('baño')) return 990;
+  if(t.includes('vidrio')) return 990;
+  if(t.includes('multiuso')) return 990;
+  if(t.includes('polvo')) return 1495;
+  if(t.includes('alfombra')) return 1495;
+  return 990;
+}
+const COMISION_ML_FIJA = 0.139;
+const IMPUESTO_CREDITOS_DEBITOS = 0.006;
+
 function runSalesAggregation(){
   const orders = PROVINCE_FILTER === 'all' ? RAW_ORDERS : RAW_ORDERS.filter(o => o.province === PROVINCE_FILTER);
 
   let totalMoney = 0;
   let totalUnits = 0;
-  let totalFees = 0;
+  let totalCostoFijo = 0;
   const buyerIds = new Set();
   const buyerCounts = {};
   const buyerPurchaseKeys = {};
@@ -900,10 +946,12 @@ function runSalesAggregation(){
     }
     ordersByDay[day] = (ordersByDay[day] || 0) + 1;
     (o.order_items||[]).forEach(oi=>{
-      units += (Number(oi.quantity) || 0);
-      totalFees += (oi.sale_fee || 0);
-      const t = oi.item && oi.item.title ? oi.item.title.trim().toLowerCase() : null;
-      if(t){ byTitle[t] = (byTitle[t]||0) + (Number(oi.quantity) || 0); }
+      const qty = Number(oi.quantity) || 0;
+      units += qty;
+      const title = oi.item && oi.item.title ? oi.item.title : '';
+      totalCostoFijo += costoFijoMLPorTitulo(title) * qty;
+      const t = title.trim().toLowerCase();
+      if(t){ byTitle[t] = (byTitle[t]||0) + qty; }
     });
     totalMoney += money;
     totalUnits += units;
@@ -911,6 +959,13 @@ function runSalesAggregation(){
     buckets[day].money += money;
     buckets[day].units += units;
   });
+  const cargoPorVender = totalMoney * COMISION_ML_FIJA;
+  const comisionML = cargoPorVender + totalCostoFijo;
+  const impuestoCreditosDebitos = totalMoney * IMPUESTO_CREDITOS_DEBITOS;
+  const IVA_RATE = 0.21;
+  const ivaPortion = totalMoney - (totalMoney / (1 + IVA_RATE));
+  const impuestos = impuestoCreditosDebitos + ivaPortion;
+  const gananciaNeta = totalMoney - comisionML - impuestos;
   const orderCount = buyerIds.size;
   DAILY_ORDERS_COUNT = ordersByDay;
   DAILY_BUYERS_COUNT = {};
@@ -929,13 +984,15 @@ function runSalesAggregation(){
   document.getElementById('cardUnits').innerHTML = totalUnits.toLocaleString('es-AR')+' <small>'+dayCount+'d</small>';
   const avgTicket = orderCount > 0 ? totalMoney / orderCount : 0;
   document.getElementById('cardTicket').innerHTML = '$'+Math.round(avgTicket).toLocaleString('es-AR')+' <small>('+orderCount+' compradores)</small>';
-  document.getElementById('cardFees').textContent = '$'+Math.round(totalFees).toLocaleString('es-AR');
-  document.getElementById('cardNet').textContent = '$'+Math.round(totalMoney - totalFees).toLocaleString('es-AR');
+  document.getElementById('cardFees').textContent = '$'+Math.round(comisionML).toLocaleString('es-AR');
+  document.getElementById('cardTax').textContent = '$'+Math.round(impuestos).toLocaleString('es-AR');
+  document.getElementById('cardNet').textContent = '$'+Math.round(gananciaNeta).toLocaleString('es-AR');
   renderSalesChart();
   renderVisitsChart();
   renderRanking();
   renderForecast();
   renderStockTable();
+  renderProvinceBreakdown();
 }
 
 function renderSalesChart(){
@@ -1107,6 +1164,33 @@ function renderVisitsChart(){
       }
     }
   });
+}
+
+function renderProvinceBreakdown(){
+  const wrap = document.getElementById('provinceBreakdownWrap');
+  if(RAW_ORDERS.length === 0){
+    wrap.innerHTML = '<div class="empty">Sin datos aún</div>';
+    return;
+  }
+  const byProvince = {};
+  RAW_ORDERS.forEach(o=>{
+    const prov = o.province || 'Sin dato';
+    if(!byProvince[prov]) byProvince[prov] = { units: 0, buyers: new Set() };
+    (o.order_items||[]).forEach(oi=>{ byProvince[prov].units += (Number(oi.quantity) || 0); });
+    if(o.buyer && o.buyer.id) byProvince[prov].buyers.add(o.buyer.id);
+  });
+  const rows = Object.keys(byProvince)
+    .map(prov => ({ prov, units: byProvince[prov].units, buyers: byProvince[prov].buyers.size }))
+    .sort((a,b)=> b.units - a.units);
+
+  let html = rows.map(r=>{
+    return '<tr><td>'+escapeHtml(r.prov)+'</td><td class="num" style="width:140px;">'+r.units+' un.</td><td class="num" style="width:160px;">'+r.buyers+' compradores</td></tr>';
+  }).join('');
+  const totalUnits = rows.reduce((s,r)=>s+r.units,0);
+  const totalBuyers = new Set();
+  RAW_ORDERS.forEach(o=>{ if(o.buyer && o.buyer.id) totalBuyers.add(o.buyer.id); });
+  html += '<tr style="font-weight:600;"><td>TOTAL</td><td class="num">'+totalUnits+' un.</td><td class="num">'+totalBuyers.size+' compradores</td></tr>';
+  wrap.innerHTML = '<table><thead><tr><th>Provincia</th><th style="text-align:right">Unidades</th><th style="text-align:right">Compradores únicos</th></tr></thead><tbody>'+html+'</tbody></table>';
 }
 
 function renderRanking(){
