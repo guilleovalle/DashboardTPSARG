@@ -719,7 +719,7 @@ function renderStockTable(){
     else if(qty <= 15){ pill='mid'; label='bajo'; }
     const key = (it.title||'').trim().toLowerCase();
     const dupBadge = STOCK_TITLE_COUNTS[key] > 1 ? ' <span class="pill mid">mismo título ×'+STOCK_TITLE_COUNTS[key]+'</span>' : '';
-    const soldPeriod = SALES_BY_TITLE[key] || 0;
+    const soldPeriod = soldForIds(it.ids);
     return '<tr>' +
       '<td><div class="prod-title"><a href="'+it.permalink+'" target="_blank">'+escapeHtml(it.title)+'</a>'+dupBadge+'</div><div class="prod-id">'+it.ids.join(', ')+'</div></td>' +
       '<td class="num">$'+Math.round(it.price).toLocaleString('es-AR')+'</td>' +
@@ -778,6 +778,12 @@ let DAILY_BUCKETS = {};
 let STOCK_GROUPS = [];
 let STOCK_TITLE_COUNTS = {};
 let SALES_BY_TITLE = {};
+let SALES_BY_ITEM = {};
+let TITLE_BY_ITEM = {};
+
+function soldForIds(ids){
+  return (ids || []).reduce((s, id) => s + (SALES_BY_ITEM[id] || 0), 0);
+}
 let PERIOD_DAY_COUNT = 1;
 let DAILY_ORDERS_COUNT = {};
 let DAILY_BUYERS_COUNT = {};
@@ -924,6 +930,7 @@ function runSalesAggregation(){
   const buyerPurchaseKeys = {};
   const buckets = {};
   const byTitle = {};
+  const byItem = {};
   const ordersByDay = {};
   const buyersByDay = {};
 
@@ -952,6 +959,8 @@ function runSalesAggregation(){
       totalCostoFijo += costoFijoMLPorTitulo(title) * qty;
       const t = title.trim().toLowerCase();
       if(t){ byTitle[t] = (byTitle[t]||0) + qty; }
+      const iid = oi.item && oi.item.id;
+      if(iid){ byItem[iid] = (byItem[iid]||0) + qty; TITLE_BY_ITEM[iid] = title || TITLE_BY_ITEM[iid] || iid; }
     });
     totalMoney += money;
     totalUnits += units;
@@ -978,6 +987,7 @@ function runSalesAggregation(){
 
   DAILY_BUCKETS = buckets;
   SALES_BY_TITLE = byTitle;
+  SALES_BY_ITEM = byItem;
   const dayCount = Math.max(1, Math.round((new Date(PERIOD_TO_KEY+'T00:00:00Z') - new Date(PERIOD_FROM_KEY+'T00:00:00Z')) / 86400000) + 1);
   PERIOD_DAY_COUNT = dayCount;
   document.getElementById('cardMoney').innerHTML = '$'+Math.round(totalMoney).toLocaleString('es-AR')+' <small>'+dayCount+'d</small>';
@@ -1199,13 +1209,18 @@ function renderRanking(){
     wrap.innerHTML = '<div class="empty">Sin datos aún</div>';
     return;
   }
-  const seenTitles = new Set();
+  const byKey = {};
   const universe = [];
   STOCK_GROUPS.forEach(g=>{
     const key = (g.title||'').trim().toLowerCase();
-    if(seenTitles.has(key)) return;
-    seenTitles.add(key);
-    universe.push({ title: g.title, units: SALES_BY_TITLE[key] || 0 });
+    if(!byKey[key]){ byKey[key] = { title: g.title, units: 0 }; universe.push(byKey[key]); }
+    byKey[key].units += soldForIds(g.ids);
+  });
+  const activeIds = new Set();
+  STOCK_GROUPS.forEach(g => (g.ids || []).forEach(id => activeIds.add(id)));
+  Object.keys(SALES_BY_ITEM).forEach(id=>{
+    if(activeIds.has(id) || !SALES_BY_ITEM[id]) return;
+    universe.push({ title: (TITLE_BY_ITEM[id] || id) + ' (publicación no activa · ' + id + ')', units: SALES_BY_ITEM[id], inactive: true });
   });
   const sorted = universe.slice().sort((a,b)=> b.units - a.units);
 
@@ -1214,8 +1229,10 @@ function renderRanking(){
     return;
   }
   let rows = sorted.map((r,i)=>{
-    return '<tr><td class="prod-id" style="width:32px;">'+(i+1)+'</td><td class="prod-title">'+escapeHtml(r.title)+'</td><td class="num" style="width:120px;">'+r.units+' un.</td></tr>';
+    const style = r.inactive ? ' style="color:var(--text-mid);"' : '';
+    return '<tr><td class="prod-id" style="width:32px;">'+(i+1)+'</td><td class="prod-title"'+style+'>'+escapeHtml(r.title)+'</td><td class="num" style="width:120px;">'+r.units+' un.</td></tr>';
   }).join('');
+  rows += '<tr style="font-weight:600;"><td></td><td>TOTAL</td><td class="num">'+sorted.reduce((s,r)=>s+r.units,0)+' un.</td></tr>';
   wrap.innerHTML = '<table><thead><tr><th></th><th>Producto</th><th style="text-align:right">Vendido (período)</th></tr></thead><tbody>'+rows+'</tbody></table>';
 }
 
@@ -1226,8 +1243,7 @@ function renderForecast(){
     return;
   }
   const rows = STOCK_GROUPS.map(g=>{
-    const key = (g.title||'').trim().toLowerCase();
-    const soldInPeriod = SALES_BY_TITLE[key] || 0;
+    const soldInPeriod = soldForIds(g.ids);
     const avgDaily = soldInPeriod / PERIOD_DAY_COUNT;
     const forecast30 = Math.round(avgDaily * 30);
     let coverage, coveragePill;
