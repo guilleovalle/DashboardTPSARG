@@ -401,6 +401,14 @@
     <div id="forecastTableWrap"><div class="empty">Sin datos aún</div></div>
   </section>
 
+  <section>
+    <div class="section-head">
+      <h2>Recompra por producto</h2>
+      <span class="count">compradores que volvieron a comprar el mismo producto en otra compra · usa "Desde el inicio"</span>
+    </div>
+    <div id="repurchaseWrap"><div class="empty">Sin datos aún</div></div>
+  </section>
+
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
@@ -1003,6 +1011,7 @@ function runSalesAggregation(){
   renderForecast();
   renderStockTable();
   renderProvinceBreakdown();
+  renderRepurchase();
 }
 
 function renderSalesChart(){
@@ -1201,6 +1210,64 @@ function renderProvinceBreakdown(){
   RAW_ORDERS.forEach(o=>{ if(o.buyer && o.buyer.id) totalBuyers.add(o.buyer.id); });
   html += '<tr style="font-weight:600;"><td>TOTAL</td><td class="num">'+totalUnits+' un.</td><td class="num">'+totalBuyers.size+' compradores</td></tr>';
   wrap.innerHTML = '<table><thead><tr><th>Provincia</th><th style="text-align:right">Unidades</th><th style="text-align:right">Compradores únicos</th></tr></thead><tbody>'+html+'</tbody></table>';
+}
+
+function renderRepurchase(){
+  const wrap = document.getElementById('repurchaseWrap');
+  const orders = PROVINCE_FILTER === 'all' ? RAW_ORDERS : RAW_ORDERS.filter(o => o.province === PROVINCE_FILTER);
+  const prods = {};
+  orders.forEach(o=>{
+    if(!o.buyer || !o.buyer.id) return;
+    const bid = o.buyer.id;
+    const pkey = o.pack_id ? ('pack:'+o.pack_id) : ('order:'+o.id);
+    const ts = new Date(o.date_created).getTime();
+    (o.order_items||[]).forEach(oi=>{
+      const title = (oi.item && oi.item.title) ? oi.item.title : '';
+      const k = title.trim().toLowerCase();
+      if(!k) return;
+      if(!prods[k]) prods[k] = { title: title, buyers: {} };
+      if(!prods[k].buyers[bid]) prods[k].buyers[bid] = {};
+      const prev = prods[k].buyers[bid][pkey];
+      if(prev === undefined || ts < prev) prods[k].buyers[bid][pkey] = ts;
+    });
+  });
+  const rows = Object.keys(prods).map(k=>{
+    const p = prods[k];
+    const bids = Object.keys(p.buyers);
+    let repeat = 0, gapSum = 0, gapN = 0;
+    bids.forEach(b=>{
+      const times = Object.values(p.buyers[b]).sort((x,y)=>x-y);
+      if(times.length > 1){
+        repeat++;
+        gapSum += (times[1] - times[0]) / 86400000;
+        gapN++;
+      }
+    });
+    return { title: p.title, buyers: bids.length, repeat: repeat, rate: bids.length ? repeat / bids.length : 0, gap: gapN ? Math.round(gapSum / gapN) : null };
+  }).sort((a,b)=> b.rate - a.rate || b.buyers - a.buyers);
+
+  if(rows.length === 0){
+    wrap.innerHTML = '<div class="empty">Sin datos aún</div>';
+    return;
+  }
+  const totBuyers = new Set();
+  const totRepeat = new Set();
+  Object.keys(prods).forEach(k=>{
+    Object.keys(prods[k].buyers).forEach(b=>{
+      totBuyers.add(b + '|' + k);
+      if(Object.keys(prods[k].buyers[b]).length > 1) totRepeat.add(b + '|' + k);
+    });
+  });
+  let html = rows.map(r=>
+    '<tr><td class="prod-title">'+escapeHtml(r.title)+'</td>' +
+    '<td class="num" style="width:130px;">'+r.buyers+'</td>' +
+    '<td class="num" style="width:130px;">'+r.repeat+'</td>' +
+    '<td class="num" style="width:120px;">'+(r.rate*100).toFixed(1)+'%</td>' +
+    '<td class="num" style="width:150px;">'+(r.gap === null ? '—' : r.gap+' días')+'</td></tr>'
+  ).join('');
+  const totRate = totBuyers.size ? (totRepeat.size / totBuyers.size * 100).toFixed(1) : '0.0';
+  html += '<tr style="font-weight:600;"><td>TOTAL</td><td class="num">'+totBuyers.size+'</td><td class="num">'+totRepeat.size+'</td><td class="num">'+totRate+'%</td><td></td></tr>';
+  wrap.innerHTML = '<table><thead><tr><th>Producto</th><th style="text-align:right">Compradores únicos</th><th style="text-align:right">Recompraron</th><th style="text-align:right">Tasa de recompra</th><th style="text-align:right">Días 1ª → 2ª compra</th></tr></thead><tbody>'+html+'</tbody></table>';
 }
 
 function renderRanking(){
