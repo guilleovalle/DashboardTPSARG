@@ -672,9 +672,9 @@ let items = [];
   const seenItemIds = new Set();
   for(let i=0;i<ids.length;i+=20){
     const chunk = ids.slice(i,i+20);
-    const data = await mlFetch('/items?ids=' + chunk.join(','));
+    const data = await mlFetch('/items/bulk?ids=' + chunk.join(','));
     data.forEach(d=>{
-      if(d.code === 200 && !seenItemIds.has(d.body.id) && !EXCLUDED_ITEM_IDS.has(d.body.id)){
+            if((d.code ?? d.status_code ?? d.status) === 200 && d.body && !seenItemIds.has(d.body.id) && !EXCLUDED_ITEM_IDS.has(d.body.id)){
         seenItemIds.add(d.body.id);
         items.push(d.body);
       }
